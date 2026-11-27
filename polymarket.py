@@ -68,6 +68,7 @@ def fetch_current() -> pd.DataFrame:
             "volume_usd": float(m.get("volumeNum") or m.get("volume") or 0),
             "liquidity_usd": float(m.get("liquidityNum") or m.get("liquidity") or 0),
             "token_yes": tokens[0] if tokens else None,
+            "start_date": m.get("startDate") or m.get("createdAt") or (events[0].get("startDate")),
         })
     df = pd.DataFrame(rows).dropna(subset=["price"])
     total = df["price"].sum()
@@ -83,31 +84,44 @@ def _prices(params: dict) -> list:
     return r.json().get("history", [])
 
 
-def _history_one(token: str) -> pd.Series:
-    """Hourly prices, indexed by UTC hour (last price within each hour). Each snapshot is stamped
-    one second earlier, so a price taken exactly at midnight counts as the previous day's close."""
-    hist = []
+CHUNK_DAYS = 15  # Polymarket serves hourly prices in windows of a few weeks at most
+
+
+def _chunk(token: str, start: int, end: int) -> list:
     try:
-        hist = _prices({"market": token, "interval": "max", "fidelity": 60})
+        return _prices({"market": token, "startTs": start, "endTs": end, "fidelity": 60})
     except Exception:
-        hist = []
-    ts = [h["t"] for h in hist]
-    coarse = len(ts) > 2 and pd.Series(ts).diff().median() > 3 * 3600
-    if not hist or coarse:  # ask in explicit 15-day windows, newest first, until the market's start
-        end, hist = int(time.time()), []
-        for _ in range(60):  # up to ~2.5 years
-            start = end - 15 * 86400
-            try:
-                chunk = _prices({"market": token, "startTs": start, "endTs": end, "fidelity": 60})
-            except Exception:
-                chunk = []
-            if not chunk and hist:
-                break
-            hist = chunk + hist
-            end = start
+        return []
+
+
+def _history_one(token: str, start_date=None) -> pd.Series:
+    """Hourly prices since the market opened, indexed by UTC hour (last price within each hour).
+
+    Polymarket's 'interval=max' answer only covers about the last month at hourly detail, so the
+    history is requested in 15-day windows from the market's start date until today. Each
+    snapshot is stamped one second earlier, so a price taken exactly at midnight counts as the
+    previous day's close."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    end = int(time.time())
+    try:
+        start = int(pd.Timestamp(start_date).timestamp()) if start_date else None
+    except (ValueError, TypeError):
+        start = None
+    if start is None:  # unknown start: go back up to ~2.5 years
+        start = end - 60 * CHUNK_DAYS * 86400
+    edges = list(range(start, end, CHUNK_DAYS * 86400)) + [end]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        chunks = list(pool.map(lambda w: _chunk(token, w[0], w[1]), zip(edges[:-1], edges[1:])))
+    hist = [h for c in chunks for h in c]
+    if not hist:  # last resort: whatever the default answer covers
+        try:
+            hist = _prices({"market": token, "interval": "max", "fidelity": 60})
+        except Exception:
+            hist = []
     if not hist:
         return pd.Series(dtype=float)
-    h = pd.DataFrame(hist)
+    h = pd.DataFrame(hist).drop_duplicates("t").sort_values("t")
     h["time"] = pd.to_datetime(h["t"] - 1, unit="s", utc=True).dt.floor("h")
     return h.groupby("time")["p"].last()
 
@@ -136,11 +150,11 @@ def fetch_intraday(current: pd.DataFrame, start_ts: int) -> pd.DataFrame:
 
 def fetch_history(current: pd.DataFrame) -> pd.DataFrame:
     """Hourly history, wide: one column per candidate (raw price), UTC hourly index, forward-filled.
-    `current` only needs the columns candidate and token_yes."""
+    `current` only needs the columns candidate, token_yes and start_date."""
     series = {}
     for _, row in current.iterrows():
         if row["token_yes"]:
-            s = _history_one(row["token_yes"])
+            s = _history_one(row["token_yes"], row.get("start_date"))
             if not s.empty:
                 series[row["candidate"]] = s
     if not series:

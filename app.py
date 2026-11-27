@@ -343,7 +343,7 @@ def canon(name: str) -> str:
 
 
 ART = "America/Argentina/Buenos_Aires"
-ID_COLUMNS = {"Polymarket": ["candidate", "token_yes"], "Kalshi": ["candidate", "ticker", "open_time"]}
+ID_COLUMNS = {"Polymarket": ["candidate", "token_yes", "start_date"], "Kalshi": ["candidate", "ticker", "open_time"]}
 
 
 def to_art(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -553,7 +553,7 @@ def current_sheets(venues: list, cands: list | None = None) -> dict:
     for v in venues:
         now = MARKETS[v]["now"]
         now = now if cands is None else now[now["candidate"].isin(cands)]
-        out[f"Current {v}"] = now.drop(columns=[c for c in ("token_yes", "open_time") if c in now]).copy()
+        out[f"Current {v}"] = now.drop(columns=[c for c in ("token_yes", "open_time", "start_date") if c in now]).copy()
     return out
 
 
@@ -702,7 +702,7 @@ else:
         tabs = st.tabs(AVAILABLE)
         for tab, v in zip(tabs, AVAILABLE):
             with tab:
-                depth = MARKETS[v]["now"].drop(columns=[c for c in ("token_yes", "open_time") if c in MARKETS[v]["now"]]).copy()
+                depth = MARKETS[v]["now"].drop(columns=[c for c in ("token_yes", "open_time", "start_date") if c in MARKETS[v]["now"]]).copy()
                 depth.attrs = {}
                 depth["spread"] = depth["best_ask"] - depth["best_bid"]
                 first = ["candidate", "probability", "price", "best_bid", "best_ask", "spread"]
