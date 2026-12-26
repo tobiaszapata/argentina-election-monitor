@@ -92,26 +92,29 @@ def _get_json(url: str, params: dict, tries: int = 3):
                 wait = 1.0
             time.sleep(min(max(wait, 0.5), 5))
             continue
-        r.raise_for_status()
+        if not r.ok:  # keep the server's reason, e.g. which parameter it rejected
+            raise requests.HTTPError(f"{r.status_code} {r.text[:160]}")
         return r.json()
 
 
-def _prices(params: dict) -> list:
-    """CLOB price history (older endpoint): [{'t': seconds, 'p': price}]."""
-    return (_get_json(f"{CLOB}/prices-history", params) or {}).get("history", [])
-
-
-def _v2(params: dict, max_pages: int = 30) -> list:
-    """Data API price history, following the pages: [(seconds, price)]."""
+def _v2(params: dict, max_pages: int = 20) -> list:
+    """Data API price history (GET /v2/prices-history), following the pages: [(seconds, price)]."""
     out, q = [], dict(params)
     for _ in range(max_pages):
-        data = _get_json(f"{DATA_API}/v2/prices-history", q) or {}
+        try:
+            data = _get_json(f"{DATA_API}/v2/prices-history", q) or {}
+        except requests.HTTPError:
+            if "cursor" in q and len(q) > 2:  # some servers want only the token and the cursor
+                q = {"token_id": params["token_id"], "cursor": q["cursor"]}
+                data = _get_json(f"{DATA_API}/v2/prices-history", q) or {}
+            else:
+                raise
         out += [(int(x["timestamp"]), float(x["price"])) for x in data.get("data", [])
                 if x.get("timestamp") is not None and x.get("price") is not None]
         nxt = (data.get("pagination") or {}).get("next_cursor")
         if not nxt:
             break
-        q = {"token_id": params["token_id"], "cursor": nxt}
+        q = dict(params, cursor=nxt)
     return out
 
 
@@ -126,55 +129,25 @@ def _to_series(points: list) -> pd.Series:
     return h.groupby("time")["p"].last()
 
 
-def _start_ts(start_date, end: int) -> int:
-    try:
-        return int(pd.Timestamp(start_date).timestamp())
-    except (ValueError, TypeError):
-        return end - 900 * 86400
-
-
 def _history_one(token: str, start_date=None) -> tuple:
-    """Prices since the market opened, hourly where Polymarket still keeps hourly detail (about the
-    last three months) and every few hours before that. Returns (series, note on what answered).
-
-    1) Data API: the whole life of the market (interval=max), plus the last 88 days at one-hour steps.
-    2) If that gives nothing: the older CLOB endpoint, in 15-day windows from the start date."""
-    end = int(time.time())
+    """Prices over the whole life of the market from the Data API, every 3 hours (Polymarket keeps
+    that grain permanently; finer grains only cover recent weeks). If the 3-hour series comes back
+    empty, the 12-hour one is used. Returns (series, note on what answered)."""
     notes = []
-    try:
-        full = _v2({"token_id": token, "interval": "max"})
-        recent = _v2({"token_id": token, "start": end - 88 * 86400, "end": end, "bucket_seconds": 3600})
-        if recent:
-            cut = min(t for t, _ in recent)
-            full = [x for x in full if x[0] < cut] + recent
-        if full:
-            return _to_series(full), "data-api"
-        notes.append("data-api: no points")
-    except Exception as e:
-        notes.append(f"data-api: {str(e)[:80]}")
-    points = []
-    try:
-        points = _prices({"market": token, "interval": "max", "fidelity": 60})
-    except Exception as e:
-        notes.append(f"clob max: {str(e)[:80]}")
-    first = min((x["t"] for x in points), default=end)
-    t0 = _start_ts(start_date, end)
-    while first - t0 > 86400:  # older part, 15 days at a time, newest first
-        a = max(t0, first - 15 * 86400)
+    for width in (10800, 43200):
         try:
-            chunk = _prices({"market": token, "startTs": a, "endTs": first, "fidelity": 60})
+            pts = _v2({"token_id": token, "interval": "max", "bucket_seconds": width})
+            if pts:
+                return _to_series(pts), f"data-api {width // 3600}h"
+            notes.append(f"{width // 3600}h: no points")
         except Exception as e:
-            notes.append(f"clob window: {str(e)[:80]}")
-            break
-        points = chunk + points
-        first = a
-    series = _to_series([(x["t"], x["p"]) for x in points])
-    return series, ("clob" if not series.empty else "; ".join(notes) or "no data")
+            notes.append(f"{width // 3600}h: {str(e)[:90]}")
+    return pd.Series(dtype=float), "data-api " + "; ".join(notes)
 
 
 def fetch_history(current: pd.DataFrame) -> tuple:
     """Price history, wide: one column per candidate (raw price), UTC hourly index, forward-filled.
-    `current` only needs the columns candidate, token_yes and start_date.
+    `current` only needs the columns candidate and token_yes.
     Returns (wide table, {candidate: which source answered or why it failed})."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -192,7 +165,7 @@ def fetch_history(current: pd.DataFrame) -> tuple:
 
 
 def fetch_intraday(current: pd.DataFrame, start_ts: int) -> pd.DataFrame:
-    """Prices since `start_ts` (Unix seconds) every ~10 minutes, wide: one column per candidate
+    """Prices since `start_ts` (Unix seconds) every 5 minutes, wide: one column per candidate
     (raw price), exact UTC times, forward-filled."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -200,14 +173,7 @@ def fetch_intraday(current: pd.DataFrame, start_ts: int) -> pd.DataFrame:
 
     def one(token):
         try:
-            pts = _v2({"token_id": token, "start": start_ts, "end": end, "bucket_seconds": 600})
-            if pts:
-                return pts
-        except Exception:
-            pass
-        try:
-            return [(x["t"], x["p"]) for x in _prices({"market": token, "startTs": start_ts, "endTs": end,
-                                                        "fidelity": 10})]
+            return _v2({"token_id": token, "start": start_ts, "end": end, "bucket_seconds": 300})
         except Exception:
             return []
 

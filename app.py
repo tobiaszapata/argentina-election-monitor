@@ -526,7 +526,7 @@ def history_span(venues: list) -> str:
 
 def time_caption(venues: list, period):
     live = max(MARKETS[v]["live_at"] for v in venues)
-    freq = ("today's prices since midnight (about every 10 minutes on Polymarket, every minute on Kalshi), "
+    freq = ("today's prices since midnight (every 5 minutes on Polymarket, every minute on Kalshi), "
             "starting from yesterday's close" if period == "today"
             else "one point per day: the probability at the last time available before midnight")
     st.caption(f"Argentine time (UTC-3). The line shows {freq}; the dot at the end is the live probability, "
@@ -543,8 +543,8 @@ def venue_info(venues: list) -> dict:
                          "midnight in Argentina; it can differ slightly from the market's own daily close "
                          "(UTC). Today's value is the live probability. The 'Today' sheet has today's prices "
                          "since midnight, starting from yesterday's close.")
-    info["History"] = ("Since each market opened. Polymarket keeps hourly prices for about the last three "
-                       "months and prices every few hours before that; Kalshi keeps hourly prices.")
+    info["History"] = ("Since each market opened. Polymarket: prices every 3 hours (the finest step it keeps for the "
+                       "whole life of a market); Kalshi: hourly prices.")
     info["Retrieved"] = " / ".join(f"{v} {MARKETS[v]['live_at']:%Y-%m-%d %H:%M} (Argentina)" for v in venues)
     return info
 
