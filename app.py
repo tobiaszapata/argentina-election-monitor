@@ -264,11 +264,16 @@ def load_polls(polls_url: str | None, spaces_url: str | None, stamp: float):
         notes += n2
     rows, spaces, problems = polls_mod.clean(raw, raw_spaces)
     problems = notes + problems
+    gid = re.search(r"gid=(\d+)", polls_url or "")
+    filled = raw.astype(str).apply(lambda r: any(v.strip() not in ("", "nan", "None") for v in r), axis=1).sum() \
+        if not raw.empty else 0
+    origin = origin + (f" (tab gid {gid.group(1)})" if gid else "")
+    read = {"rows": int(filled), "columns": [str(c) for c in raw.columns][:10]}
     if not spaces_url and not SPACES_FILE:
         problems = problems + ([] if rows.empty else [
             "The spaces sheet is not connected (secret SPACES_CSV_URL), so the default "
             "space-to-bloc list is being used."])
-    return rows, spaces, problems, origin
+    return rows, spaces, problems, origin, read
 
 
 def _stamp(path):
@@ -750,11 +755,11 @@ try:
 except Exception:  # no secrets configured (e.g. running locally)
     polls_url = spaces_url = None
 try:
-    POLLS, SPACES, poll_problems, poll_origin = load_polls(
+    POLLS, SPACES, poll_problems, poll_origin, POLLS_READ = load_polls(
         polls_url, spaces_url, _stamp(POLLS_FILE) + _stamp(SPACES_FILE))
 except Exception as e:
-    POLLS, SPACES, poll_problems, poll_origin = pd.DataFrame(), pd.DataFrame(), [
-        f"Could not read the polls sheet: {e}"], ""
+    POLLS, SPACES, poll_problems, poll_origin, POLLS_READ = pd.DataFrame(), pd.DataFrame(), [
+        f"Could not read the polls sheet: {e}"], "", {}
 
 for p in poll_problems:
     st.warning(p)
@@ -807,8 +812,18 @@ def default_custom_groups(polls: pd.DataFrame) -> list:
 
 
 if POLLS is None or POLLS.empty:
-    st.info("No polls loaded yet. Add rows to the polls sheet (one row per space reported by "
-            "each poll) and they will appear here on the next refresh. Expected columns: "
+    read = POLLS_READ or {}
+    if read.get("rows"):
+        what = (f"The polls link was read and has {read['rows']} filled row(s), but none could be used: "
+                "check the warnings above.")
+    elif read:
+        what = ("The polls link was read, but below the header row it is empty. Check that the link in the "
+                "secret POLLS_CSV_URL is the one of the tab where you are adding the polls (each tab, and "
+                "each copy of the spreadsheet, has its own link), then press 'Refresh data now'.")
+    else:
+        what = "Add rows to the polls sheet (one row per space reported by each poll)."
+    st.info(f"No polls loaded yet. {what} Read from: {poll_origin or 'nothing'}. Columns found: "
+            f"{', '.join(read.get('columns', [])) or 'none'}. Expected columns: "
             + ", ".join(polls_mod.COLUMNS) + ".")
 else:
     @st.fragment
