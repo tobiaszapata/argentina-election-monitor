@@ -54,6 +54,19 @@ ICG_COLOR, ICC_COLOR = "#1B2A41", "#D99A00"
 PLOTLY_CONFIG = {"displaylogo": False, "scrollZoom": False, "modeBarButtons": [["toImage"]],
                  "toImageButtonOptions": {"format": "png", "scale": 2}}
 
+# Colors offered for poll and market groups: name -> hex. The first ones follow the reference chart.
+GROUP_COLORS = {
+    "Violet": "#7B61C9", "Light blue": "#4FA8E0", "Blue": "#1F5FAD", "Yellow": "#E3B505",
+    "Orange": "#F08A24", "Green": "#3F9C7B", "Red": "#D0544B", "Pink": "#D46BA8",
+    "Brown": "#8D6E63", "Grey": "#9AA3B2",
+}
+
+def swatch(hex_color: str) -> str:
+    return (f"<div style='width:1.4rem;height:1.4rem;border-radius:50%;margin-bottom:1rem;"
+            f"background:{hex_color};'></div>")
+
+
+
 
 def _dark_theme() -> bool:
     try:
@@ -212,10 +225,11 @@ def load_venue_now(venue: str):
     return VENUES[venue].fetch_current()
 
 
-@st.cache_data(ttl=1800, show_spinner="Fetching prediction market price history...")
+@st.cache_data(ttl=1800, show_spinner="Fetching prediction market price history (first load takes a moment)...")
 def load_venue_history(venue: str, ids: pd.DataFrame):
-    """Hourly history. `ids` holds only stable identifiers (candidate, token or ticker), so the
-    cache lasts its full 30 minutes instead of resetting every time prices move."""
+    """History since each market opened, as (wide table, {candidate: note}). `ids` holds only stable
+    identifiers (candidate, token or ticker, start date), so the cache lasts its full 30 minutes
+    instead of resetting every time prices move."""
     return VENUES[venue].fetch_history(ids)
 
 
@@ -223,6 +237,11 @@ def load_venue_history(venue: str, ids: pd.DataFrame):
 def load_venue_intraday(venue: str, ids: pd.DataFrame, start_ts: int):
     """Today's prices since midnight in Argentina, at the finest step each market offers."""
     return VENUES[venue].fetch_intraday(ids, start_ts)
+
+
+@st.cache_data(ttl=300, show_spinner="Fetching order books...")
+def load_venue_depth(venue: str, ids: pd.DataFrame):
+    return VENUES[venue].fetch_depth(ids)
 
 
 @st.cache_data(ttl=600, show_spinner="Loading polls...")
@@ -306,16 +325,28 @@ st.markdown("What prediction markets, opinion polls and public-confidence survey
 
 fresh = []
 if ICG:
-    fresh.append(f"Government confidence: {ICG[0]['date'].max():%B %Y}")
+    fresh.append(f"Government confidence: {ICG[0]['date'].max():%B %Y} "
+                 f"({'Google Sheet' if ICG_FROM_SHEET else 'microdata file'})")
 if ICC:
-    fresh.append(f"Consumer confidence: {icc_mod.national(ICC)['date'].max():%B %Y}")
+    fresh.append(f"Consumer confidence: {icc_mod.national(ICC)['date'].max():%B %Y} "
+                 f"({'Google Sheet' if ICC_URL and not icc_path else 'workbook ' + (icc_path.name if icc_path else '')})")
 fresh.append("Prediction markets: refreshed every 5 minutes")
 st.caption("Latest data. " + "; ".join(fresh) + ".")
+if not ICG_URL and ICG:
+    st.warning("The ICG sheet is not connected (secret ICG_CSV_URL), so the charts use the microdata file "
+               "and stop at its last month.")
+if not ICC_URL and ICC:
+    st.warning("The ICC sheet is not connected (secret ICC_CSV_URL), so the charts use the ICC workbook "
+               "and stop at its last month.")
 for w in (icg_warn, icc_warn, *icg_problems, *icc_problems):
     if w:
         st.warning(w)
 
 with st.sidebar:
+    if st.button("Refresh data now", help="Reads the Google Sheets and the markets again, without "
+                                          "waiting for the automatic refresh."):
+        st.cache_data.clear()
+        st.rerun()
     st.markdown("### Contents")
     st.markdown("""
 - [Prediction markets](#prediction-markets)
@@ -333,7 +364,7 @@ st.markdown(
     "runoff. A price of 54 cents on a candidate means that market gives them a 54% chance. Prices "
     "across candidates add up to slightly more or less than 100%, so each market is rescaled to sum "
     "to 100%. Both markets are small, so a single large bet can move prices: check the depth table "
-    "at the end of this section. Each chart lets you pick one market or both.")
+    "at the end of this section.")
 
 
 def canon(name: str) -> str:
@@ -344,6 +375,7 @@ def canon(name: str) -> str:
 
 ART = "America/Argentina/Buenos_Aires"
 ID_COLUMNS = {"Polymarket": ["candidate", "token_yes", "start_date"], "Kalshi": ["candidate", "ticker", "open_time"]}
+TECH_COLUMNS = ("token_yes", "open_time", "start_date", "ticker")
 
 
 def to_art(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -386,7 +418,8 @@ def build_intraday(intra_utc: pd.DataFrame, prev_close, live: pd.Series, live_at
 
 MARKETS, DISPLAY = {}, {}
 for venue in VENUES:
-    entry = {"now": None, "norm": pd.DataFrame(), "intraday": pd.DataFrame(), "live_at": None, "error": None}
+    entry = {"now": None, "norm": pd.DataFrame(), "intraday": pd.DataFrame(), "live_at": None,
+             "error": None, "ids": None, "status": {}}
     try:
         now = load_venue_now(venue).copy()
         attrs = dict(now.attrs)
@@ -398,25 +431,30 @@ for venue in VENUES:
         live_at = to_art(pd.DatetimeIndex([attrs["fetched_at"]]))[0].floor("min")
         entry["live_at"] = live_at
         live = now.groupby("candidate")["probability"].sum()
+        raw_now = load_venue_now(venue)
+        ids = raw_now[[c for c in ID_COLUMNS[venue] if c in raw_now]].copy()
+        ids.attrs = {}
+        entry["ids"] = ids
+        fix = lambda t: t.rename(columns=lambda c: DISPLAY.get(canon(c), c)).T.groupby(level=0).sum(
+            min_count=1).T  # same display names; merge duplicated names
+        prev_close = None
         try:
-            raw_now = load_venue_now(venue)
-            ids = raw_now[[c for c in ID_COLUMNS[venue] if c in raw_now]].copy()
-            ids.attrs = {}
-            fix = lambda t: t.rename(columns=lambda c: DISPLAY.get(canon(c), c)).T.groupby(level=0).sum(
-                min_count=1).T  # same display names; merge duplicated names
-            hist = load_venue_history(venue, ids)
-            prev_close = None
+            hist, entry["status"] = load_venue_history(venue, ids)
             if hist is not None and not hist.empty:
                 entry["norm"], prev_close = build_series(fix(hist), live, live_at)
-            midnight = pd.Timestamp(live_at.normalize()).tz_localize(ART)
-            try:
-                intra = load_venue_intraday(venue, ids, int(midnight.timestamp()))
-                intra = fix(intra) if intra is not None and not intra.empty else None
-            except Exception:
-                intra = None
-            entry["intraday"] = build_intraday(intra, prev_close, live, live_at)
+            else:
+                notes = sorted(set(entry["status"].values()))
+                entry["error"] = ("no price history came back, so only today's prices are shown"
+                                  + (f" (answers: {'; '.join(notes)[:300]})" if notes else ""))
         except Exception as e:
             entry["error"] = f"price history unavailable ({e})"
+        midnight = pd.Timestamp(live_at.normalize()).tz_localize(ART)
+        try:
+            intra = load_venue_intraday(venue, ids, int(midnight.timestamp()))
+            intra = fix(intra) if intra is not None and not intra.empty else None
+        except Exception:
+            intra = None
+        entry["intraday"] = build_intraday(intra, prev_close, live, live_at)
     except Exception as e:  # network or API change: keep the rest of the page working
         entry["error"] = str(e)
     MARKETS[venue] = entry
@@ -427,20 +465,11 @@ for v, e in MARKETS.items():
         st.warning(f"{v} could not be reached right now, so it is left out of this section. "
                    f"It will load again on the next refresh. Details: {e['error'] or 'no open markets returned.'}")
     elif e["error"]:
-        st.warning(f"{v}: {e['error']}. Current prices are shown; the charts may be incomplete.")
+        st.warning(f"{v}: {e['error']}.")
 
 
 def prob(v: str) -> pd.Series:
-    return MARKETS[v]["now"].set_index("candidate")["probability"]
-
-
-def change_7d(v: str, c: str):
-    """Live probability minus the close of exactly 7 days ago (Argentine time)."""
-    norm = MARKETS[v]["norm"]
-    if norm.empty or c not in norm or c not in prob(v):
-        return None
-    past = norm[c].get(MARKETS[v]["live_at"].normalize() - pd.Timedelta(days=7))
-    return None if past is None or pd.isna(past) else prob(v)[c] - past
+    return MARKETS[v]["now"].groupby("candidate")["probability"].sum()
 
 
 def series_for(v: str, period) -> pd.DataFrame:
@@ -462,26 +491,11 @@ def find(keys, venues):
     return None
 
 
-def source_picker(key: str, container=None) -> list:
-    options = AVAILABLE + (["Both"] if len(AVAILABLE) > 1 else [])
-    choice = (container or st).radio("Market", options, index=len(options) - 1, horizontal=True, key=key,
-                      help="Polymarket lines are solid and Kalshi lines are dashed.")
-    return AVAILABLE if choice == "Both" else [choice]
-
-
 def line_name(label: str, v: str, venues: list) -> str:
     return f"{label} ({v})" if len(venues) > 1 else label
 
 
-def market_controls(key: str):
-    """Market and period selectors side by side, above the chart."""
-    c1, c2 = st.columns([1, 1.6])
-    venues = source_picker(f"src_{key}", c1)
-    period = period_picker(f"per_{key}", "daily", "3 months", c2)
-    return venues, period
-
-
-def market_chart(lines: list, key: str, period=None, height: int = 420, y_title="Probability of winning",
+def market_chart(lines: list, key: str, period=None, height: int = 440, y_title="Probability of winning",
                  suffix="%", fmt="%{y:.1f}%"):
     """lines: (name, series, color, dash). The last point of each line is the live price and is
     marked with a dot."""
@@ -492,7 +506,7 @@ def market_chart(lines: list, key: str, period=None, height: int = 420, y_title=
         if s.empty:
             continue
         fig.add_scatter(x=s.index, y=s.values, name=name, mode="lines", legendgroup=name,
-                        line=dict(color=color, width=2.2 if today else 2.6, dash=dash), hovertemplate=fmt)
+                        line=dict(color=color, width=2.2 if today else 2.4, dash=dash), hovertemplate=fmt)
         fig.add_scatter(x=[s.index[-1]], y=[s.values[-1]], mode="markers", legendgroup=name, showlegend=False,
                         marker=dict(color=color, size=9, line=dict(color="white", width=1.5)),
                         hovertemplate=fmt + " (live)<extra>" + name + "</extra>")
@@ -502,13 +516,22 @@ def market_chart(lines: list, key: str, period=None, height: int = 420, y_title=
     st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG, theme=None, key=key)
 
 
+def history_span(venues: list) -> str:
+    parts = []
+    for v in venues:
+        n = MARKETS[v]["norm"]
+        parts.append(f"{v} from {n.index.min():%d %b %Y}" if not n.empty else f"{v}: today only")
+    return "; ".join(parts)
+
+
 def time_caption(venues: list, period):
     live = max(MARKETS[v]["live_at"] for v in venues)
     freq = ("today's prices since midnight (about every 10 minutes on Polymarket, every minute on Kalshi), "
             "starting from yesterday's close" if period == "today"
             else "one point per day: the probability at the last time available before midnight")
     st.caption(f"Argentine time (UTC-3). The line shows {freq}; the dot at the end is the live probability, "
-               f"refreshed every 5 minutes (last update {live:%d %b %H:%M}).")
+               f"refreshed every 5 minutes (last update {live:%d %b %H:%M}). History available: "
+               f"{history_span(venues)}.")
 
 
 def venue_info(venues: list) -> dict:
@@ -520,216 +543,202 @@ def venue_info(venues: list) -> dict:
                          "midnight in Argentina; it can differ slightly from the market's own daily close "
                          "(UTC). Today's value is the live probability. The 'Today' sheet has today's prices "
                          "since midnight, starting from yesterday's close.")
+    info["History"] = ("Since each market opened. Polymarket keeps hourly prices for about the last three "
+                       "months and prices every few hours before that; Kalshi keeps hourly prices.")
     info["Retrieved"] = " / ".join(f"{v} {MARKETS[v]['live_at']:%Y-%m-%d %H:%M} (Argentina)" for v in venues)
     return info
 
 
-def history_sheet(venues: list, group: list, table: str = "norm") -> pd.DataFrame:
-    parts = []
-    for v in venues:
-        n = MARKETS[v][table]
-        cols = [c for c in group if c in n]
-        if cols:
-            parts.append(n[cols].rename(columns=lambda c: f"{c} ({v})"))
-    return pd.concat(parts, axis=1).reset_index() if parts else pd.DataFrame()
-
-
-def comparison_table(cands: list, venues: list) -> pd.DataFrame:
-    t = pd.DataFrame({v: prob(v).reindex(cands) for v in venues})
-    t.index.name = "Candidate"
-    if len(venues) > 1:
-        t["Gap (Kalshi - Polymarket, pts)"] = t["Kalshi"] - t["Polymarket"]
-    return t.reset_index()
-
-
-def show_comparison(t: pd.DataFrame):
-    st.dataframe(t, hide_index=True, width="stretch", column_config={
-        c: st.column_config.NumberColumn(format="%.1f%%") for c in ("Polymarket", "Kalshi")} | {
-        "Gap (Kalshi - Polymarket, pts)": st.column_config.NumberColumn(format="%+.1f")})
-
-
-def current_sheets(venues: list, cands: list | None = None) -> dict:
-    out = {}
-    for v in venues:
-        now = MARKETS[v]["now"]
-        now = now if cands is None else now[now["candidate"].isin(cands)]
-        out[f"Current {v}"] = now.drop(columns=[c for c in ("token_yes", "open_time", "start_date") if c in now]).copy()
+def default_groups(venues: list) -> list:
+    """Starting groups: Milei; the Peronist candidates; then the next candidates one by one."""
+    cands = candidates(venues)
+    milei = find(["javier milei"], venues)
+    peronists = [c for c in pm.default_peronists(cands) if c != milei]
+    out = []
+    if milei:
+        out.append(("Milei", [milei]))
+    if peronists:
+        out.append(("Peronist candidates", peronists))
+    used = {c for _, g in out for c in g}
+    out += [(c, [c]) for c in cands if c not in used]
     return out
 
+
+GROUP_COLOR_ORDER = ["Violet", "Light blue", "Yellow", "Orange", "Green", "Red", "Pink", "Blue", "Brown"]
 
 if not AVAILABLE:
     st.info("No prediction market could be reached right now.")
 else:
     @st.fragment
-    def section_head_to_head():
-        st.subheader("Milei vs. Kicillof")
-        venues, period = market_controls("h2h")
-        milei, kicillof = find(["javier milei"], venues), find(["kicillof"], venues)
-        pair = [c for c in (milei, kicillof) if c]
-        if len(pair) < 2:
-            st.info("The selected market does not list both candidates right now.")
-            return
-        cols = st.columns(len(pair) * len(venues))
-        i = 0
-        for c in pair:
-            for v in venues:
-                p = prob(v).get(c)
-                d = change_7d(v, c)
-                cols[i].metric(line_name(c, v, venues), "n/a" if p is None else f"{p:.1f}%",
-                               None if d is None else f"{d:+.1f} pts in 7 days")
-                i += 1
-        st.caption("Chance of each one becoming president, from each market's winner contract. "
-                   "Neither market has a specific Milei vs. Kicillof runoff contract.")
-        lines = [(line_name(c, v, venues), series_for(v, period)[c], color_for(c, j), VENUE_DASH[v])
-                 for v in venues for j, c in enumerate(pair) if c in series_for(v, period)]
-        if lines:
-            market_chart(lines, "pm_h2h", period)
-        gap = None
-        if len(venues) > 1:
-            n_pm, n_ks = series_for("Polymarket", period), series_for("Kalshi", period)
-            idx = n_pm.index.union(n_ks.index)  # live points can differ by a few minutes
-            n_pm, n_ks = n_pm.reindex(idx).ffill(), n_ks.reindex(idx).ffill()
-            gap = pd.DataFrame({c: n_ks[c] - n_pm[c] for c in pair if c in n_pm and c in n_ks}).dropna(how="all")
-            if not gap.empty:
-                st.markdown("**Gap between markets** (Kalshi minus Polymarket, percentage points)")
-                market_chart([(c, gap[c], color_for(c, j), "solid") for j, c in enumerate(gap.columns)],
-                             "pm_gap", period, height=280, y_title="Kalshi - Polymarket (pts)", suffix="",
-                             fmt="%{y:+.1f} pts")
-                st.caption("Above zero, Kalshi gives the candidate a higher chance than Polymarket.")
-        for v in venues:
-            source(VENUE_SOURCE[v])
-        time_caption(venues, period)
-        sheets = {"Daily close (Argentina)": history_sheet(venues, pair),
-                  "Today (Argentina)": history_sheet(venues, pair, "intraday")}
-        if gap is not None and not gap.empty:
-            sheets["Gap Kalshi-Polymarket"] = gap.reset_index()
-        sheets.update(current_sheets(venues, pair))
-        download("Milei vs. Kicillof", sheets, venue_info(venues), "markets_milei_vs_kicillof.xlsx", "dl_pm_h2h")
-
-    @st.fragment
-    def section_top4():
-        st.subheader("Top four candidates")
-        venues, period = market_controls("top4")
-        top = candidates(venues)[:4]
-        if len(venues) == 1:
-            cols = st.columns(len(top))
-            for col, c in zip(cols, top):
-                d = change_7d(venues[0], c)
-                col.metric(c, f"{prob(venues[0])[c]:.1f}%", None if d is None else f"{d:+.1f} pts in 7 days")
-        else:
-            show_comparison(comparison_table(top, venues))
-        lines = [(line_name(c, v, venues), series_for(v, period)[c], color_for(c, j), VENUE_DASH[v])
-                 for v in venues for j, c in enumerate(top) if c in series_for(v, period)]
-        if lines:
-            market_chart(lines, "pm_top4", period)
-        if len(venues) > 1:
-            st.caption("Ranked by the average of both markets. A candidate listed in only one market "
-                       "shows a blank for the other.")
-        for v in venues:
-            source(VENUE_SOURCE[v])
-        time_caption(venues, period)
-        sheets = {"Daily close (Argentina)": history_sheet(venues, top),
-                  "Today (Argentina)": history_sheet(venues, top, "intraday")}
-        if len(venues) > 1:
-            sheets["Comparison now"] = comparison_table(candidates(venues), venues)
-        sheets.update(current_sheets(venues))
-        download("top four candidates", sheets, venue_info(venues), "markets_top4.xlsx", "dl_pm_top4")
-
-    @st.fragment
     def section_matchup():
         st.subheader("Build your own matchup")
-        st.caption("Pick the candidates on each side. Each line adds up the chances of everyone on "
-                   "that side, e.g. Milei against all Peronist candidates combined.")
-        venues, period = market_controls("matchup")
-        cands = candidates(venues)
-        milei = find(["javier milei"], venues)
-        peronists = pm.default_peronists(cands) or cands[1:2]
-        a_col, b_col = st.columns(2)
-        side_a = a_col.multiselect("Side A", cands, default=[c for c in [milei or cands[0]] if c in cands],
-                                   key="side_a")
-        side_b = b_col.multiselect("Side B", [c for c in cands if c not in side_a],
-                                   default=[c for c in peronists if c not in side_a], key="side_b")
-        default_b = side_b[0] if len(side_b) == 1 else (
-            "Peronist candidates" if side_b and set(side_b) <= set(peronists) else "Side B")
-        name_a = a_col.text_input("Label for side A", "Side A" if len(side_a) != 1 else side_a[0], key="lab_a")
-        name_b = b_col.text_input("Label for side B", default_b, key="lab_b")
-        if not side_a or not side_b:
-            st.info("Choose at least one candidate on each side.")
+        st.caption("Make up to eight groups of candidates. Each line adds up the chances of everyone "
+                   "in its group, e.g. Milei against all Peronist candidates combined.")
+        c1, c2 = st.columns([1, 1.6])
+        options = AVAILABLE + (["Both"] if len(AVAILABLE) > 1 else [])
+        choice = c1.radio("Market", options, index=len(options) - 1, horizontal=True, key="src_matchup",
+                          help="With Both, Polymarket lines are solid and Kalshi lines are dashed.")
+        venues = AVAILABLE if choice == "Both" else [choice]
+        period = period_picker("per_matchup", "daily", "All", c2)
+        cands = candidates(AVAILABLE)  # same list for either market, so choices survive a switch
+        defaults = default_groups(AVAILABLE)
+        g1, g2 = st.columns([1, 1.6])
+        n_groups = g1.number_input("Number of groups", 1, 8, 2, key="mk_count")
+        rest_line = g2.toggle("Add a line with everyone else", value=False, key="mk_rest")
+
+        groups, colors = [], []
+        with st.container(border=True):
+            for i in range(int(n_groups)):
+                d_name, d_cands = defaults[i] if i < len(defaults) else (f"Group {i + 1}", [])
+                cols = st.columns([1.1, 2.6, 0.9, 0.2])
+                name = cols[0].text_input("Name", d_name, key=f"mk_name_{i}")
+                picked = cols[1].multiselect("Candidates", cands, default=[c for c in d_cands if c in cands],
+                                             key=f"mk_cands_{i}")
+                col_name = cols[2].selectbox("Color", list(GROUP_COLORS),
+                                             index=list(GROUP_COLORS).index(GROUP_COLOR_ORDER[i]),
+                                             key=f"mk_color_{i}")
+                cols[3].markdown(swatch(GROUP_COLORS[col_name]), unsafe_allow_html=True)
+                groups.append((name.strip() or f"Group {i + 1}", picked))
+                colors.append(GROUP_COLORS[col_name])
+        seen, repeated = set(), set()
+        clean = []
+        for name, picked in groups:  # a candidate counts only in the first group that has it
+            repeated |= seen & set(picked)
+            clean.append((name, [c for c in picked if c not in seen]))
+            seen |= set(picked)
+        if repeated:
+            st.warning("These candidates are in more than one group and only count in the first one: "
+                       + ", ".join(sorted(repeated)) + ".")
+        groups = [(n, g) for n, g in clean if g]
+        colors = [c for (n, g), c in zip(clean, colors) if g]
+        if not groups:
+            st.info("Choose at least one candidate in a group.")
             return
-        groups = {name_a: side_a, name_b: side_b}
-        now_rows, lines, hist, hist_h = [], [], {}, {}
-        for v in venues:
-            p = prob(v)
-            rest = [c for c in p.index if c not in side_a + side_b]
-            g = dict(groups, **({"Everyone else": rest} if rest else {}))
-            now_rows.append({"Market": v, **{k: p.reindex(m).sum() for k, m in g.items()}})
-            norm, intra, shown = MARKETS[v]["norm"], MARKETS[v]["intraday"], series_for(v, period)
-            for j, (k, m) in enumerate(g.items()):
-                cols = [c for c in m if c in norm]
-                if cols:
-                    hist[line_name(k, v, venues)] = norm[cols].sum(axis=1, min_count=1)
-                    hist_h[line_name(k, v, venues)] = intra[[c for c in cols if c in intra]].sum(axis=1, min_count=1)
-                    lines.append((line_name(k, v, venues), shown[[c for c in cols if c in shown]].sum(axis=1, min_count=1),
-                                  PALETTE[[0, 1, 5][j]], VENUE_DASH[v]))
-        now_t = pd.DataFrame(now_rows)
+        if rest_line:
+            rest = [c for c in cands if c not in seen]
+            if rest:
+                groups.append(("Everyone else", rest))
+                colors.append(GROUP_COLORS["Grey"])
+
+        # numbers now
+        now_t = pd.DataFrame({v: {n: prob(v).reindex(g).sum() for n, g in groups} for v in venues})
+        now_t.index.name = "Group"
         if len(venues) == 1:
-            cols = st.columns(len(now_t.columns) - 1)
-            for col, k in zip(cols, now_t.columns[1:]):
-                col.metric(k, f"{now_t[k].iloc[0]:.1f}%")
+            v = venues[0]
+            norm = MARKETS[v]["norm"]
+            week_ago = MARKETS[v]["live_at"].normalize() - pd.Timedelta(days=7)
+            mcols = st.columns(min(len(groups), 4))
+            for i, (n, g) in enumerate(groups):
+                past = None
+                if week_ago in norm.index:
+                    cols_in = [c for c in g if c in norm]
+                    past = norm.loc[week_ago, cols_in].sum(min_count=1) if cols_in else None
+                d = None if past is None or pd.isna(past) else now_t.loc[n, v] - past
+                mcols[i % len(mcols)].metric(n, f"{now_t.loc[n, v]:.1f}%",
+                                             None if d is None else f"{d:+.1f} pts in 7 days")
         else:
-            st.dataframe(now_t, hide_index=True, width="stretch", column_config={
-                k: st.column_config.NumberColumn(format="%.1f%%") for k in now_t.columns[1:]})
-            st.caption("Each market lists a slightly different set of candidates; a candidate a "
-                       "market does not list counts as zero there.")
+            show = now_t.copy()
+            show["Gap (Kalshi - Polymarket, pts)"] = show["Kalshi"] - show["Polymarket"]
+            st.dataframe(show.reset_index(), hide_index=True, width="stretch", column_config={
+                "Polymarket": st.column_config.NumberColumn(format="%.1f%%"),
+                "Kalshi": st.column_config.NumberColumn(format="%.1f%%"),
+                "Gap (Kalshi - Polymarket, pts)": st.column_config.NumberColumn(format="%+.1f")})
+            st.caption("Each market lists a slightly different set of candidates; a candidate a market "
+                       "does not list counts as zero there.")
+
+        lines, hist, hist_t = [], {}, {}
+        for v in venues:
+            norm, intra, shown = MARKETS[v]["norm"], MARKETS[v]["intraday"], series_for(v, period)
+            for (n, g), color in zip(groups, colors):
+                label = line_name(n, v, venues)
+                if [c for c in g if c in norm]:
+                    hist[label] = norm[[c for c in g if c in norm]].sum(axis=1, min_count=1)
+                if [c for c in g if c in intra]:
+                    hist_t[label] = intra[[c for c in g if c in intra]].sum(axis=1, min_count=1)
+                cols_in = [c for c in g if c in shown]
+                if cols_in:
+                    lines.append((label, shown[cols_in].sum(axis=1, min_count=1), color,
+                                  "dash" if v == "Kalshi" and len(venues) > 1 else "solid"))
         if lines:
             market_chart(lines, "pm_matchup", period)
             time_caption(venues, period)
         for v in venues:
             source(VENUE_SOURCE[v])
-        sides = pd.DataFrame({"side": [name_a] * len(side_a) + [name_b] * len(side_b),
-                              "candidate": side_a + side_b})
+        members = pd.DataFrame([{"group": n, "candidate": c} for n, g in groups for c in g])
         download("this matchup", {
             "Daily close (Argentina)": pd.DataFrame(hist).reset_index() if hist else pd.DataFrame(),
-            "Today (Argentina)": pd.DataFrame(hist_h).reset_index() if hist_h else pd.DataFrame(),
-            "Now": now_t, "Sides": sides,
+            "Today (Argentina)": pd.DataFrame(hist_t).reset_index() if hist_t else pd.DataFrame(),
+            "Now": now_t.reset_index(), "Groups": members,
+            **{f"All candidates {v}": MARKETS[v]["norm"].reset_index() for v in venues if not MARKETS[v]["norm"].empty},
         }, venue_info(venues), "markets_matchup.xlsx", "dl_pm_matchup")
 
-    section_head_to_head()
-    section_top4()
     section_matchup()
 
-    with st.expander("Market depth by candidate"):
-        tabs = st.tabs(AVAILABLE)
-        for tab, v in zip(tabs, AVAILABLE):
-            with tab:
-                depth = MARKETS[v]["now"].drop(columns=[c for c in ("token_yes", "open_time", "start_date") if c in MARKETS[v]["now"]]).copy()
-                depth.attrs = {}
-                depth["spread"] = depth["best_ask"] - depth["best_bid"]
-                first = ["candidate", "probability", "price", "best_bid", "best_ask", "spread"]
-                depth = depth[first + [c for c in depth.columns if c not in first]]
-                cfg = {
-                    "probability": st.column_config.NumberColumn("Probability", format="%.1f%%"),
-                    "price": st.column_config.NumberColumn("Price (USD)", format="%.3f"),
-                    "best_bid": st.column_config.NumberColumn("Best bid", format="%.3f"),
-                    "best_ask": st.column_config.NumberColumn("Best ask", format="%.3f"),
-                    "spread": st.column_config.NumberColumn("Spread", format="%.3f"),
-                    "volume_usd": st.column_config.NumberColumn("Volume traded (USD)", format="%,.0f"),
-                    "liquidity_usd": st.column_config.NumberColumn("Liquidity (USD)", format="%,.0f"),
-                    "last_trade": st.column_config.NumberColumn("Last trade", format="%.3f"),
-                    "volume_contracts": st.column_config.NumberColumn("Volume traded (contracts)", format="%,.0f"),
-                    "volume_24h_contracts": st.column_config.NumberColumn("Volume last 24h (contracts)", format="%,.0f"),
-                    "open_interest_contracts": st.column_config.NumberColumn("Open interest (contracts)", format="%,.0f"),
-                }
-                st.dataframe(depth, hide_index=True, width="stretch", column_config=cfg)
-                raw = MARKETS[v]["now"].attrs.get("raw_sum")
-                note = (f"Raw sum of all prices: {raw * 100:.1f}%. " if raw else "")
-                if v == "Kalshi":
-                    note += ("Each Kalshi contract pays 1 USD, so open interest in contracts is roughly "
-                             "the most that could be paid out, in USD. ")
-                st.caption(note + "A wide spread between best bid and best ask, low volume or low "
-                           "liquidity means the price is less reliable.")
-        download("market depth", current_sheets(AVAILABLE), venue_info(AVAILABLE),
-                 "markets_depth.xlsx", "dl_pm_depth")
+    @st.fragment
+    def section_depth():
+        with st.expander("Market depth by candidate"):
+            st.caption("From each market's order book right now. **Depth within 5 cents** is how many "
+                       "dollars of offers sit within 5 cents of the mid-point: on the buy side, what you "
+                       "could buy before the price rises 5 cents; on the sell side, what you could sell "
+                       "before it falls 5 cents. The thinner it is, the easier one bet moves the price.")
+            tabs = st.tabs(AVAILABLE)
+            sheets = {}
+            for tab, v in zip(tabs, AVAILABLE):
+                with tab:
+                    now = MARKETS[v]["now"]
+                    try:
+                        book = load_venue_depth(v, MARKETS[v]["ids"])
+                    except Exception:
+                        book = pd.DataFrame()
+                    t = now.drop(columns=[c for c in (*TECH_COLUMNS, "best_bid", "best_ask") if c in now]).copy()
+                    t.attrs = {}
+                    if not book.empty and "best_bid" in book:
+                        book = book.copy()
+                        book["candidate"] = book["candidate"].map(lambda c: DISPLAY.get(canon(c), c))
+                        t = t.merge(book.drop_duplicates("candidate"), on="candidate", how="left")
+                    else:
+                        st.warning(f"The {v} order books could not be read right now; showing prices and volume only.")
+                        t = t.merge(now[["candidate", "best_bid", "best_ask"]].drop_duplicates("candidate"),
+                                    on="candidate", how="left")
+                        t["spread"] = t["best_ask"] - t["best_bid"]
+                    first = ["candidate", "probability", "price", "best_bid", "best_ask", "spread",
+                             "ask_depth_5c_usd", "bid_depth_5c_usd"]
+                    t = t[[c for c in first if c in t] + [c for c in t.columns if c not in first]]
+                    cfg = {
+                        "candidate": st.column_config.TextColumn("Candidate"),
+                        "probability": st.column_config.NumberColumn("Probability", format="%.1f%%"),
+                        "price": st.column_config.NumberColumn("Price (USD)", format="%.3f"),
+                        "best_bid": st.column_config.NumberColumn("Best bid", format="%.3f"),
+                        "best_ask": st.column_config.NumberColumn("Best ask", format="%.3f"),
+                        "spread": st.column_config.NumberColumn("Spread", format="%.3f"),
+                        "ask_depth_5c_usd": st.column_config.NumberColumn("Buy depth within 5¢ (USD)", format="%,.0f"),
+                        "bid_depth_5c_usd": st.column_config.NumberColumn("Sell depth within 5¢ (USD)", format="%,.0f"),
+                        "book_asks_usd": st.column_config.NumberColumn("All offers to sell (USD)", format="%,.0f"),
+                        "book_bids_usd": st.column_config.NumberColumn("All bids to buy (USD)", format="%,.0f"),
+                        "last_trade": st.column_config.NumberColumn("Last trade", format="%.3f"),
+                        "volume_usd": st.column_config.NumberColumn("Volume traded (USD)", format="%,.0f"),
+                        "volume_24h_usd": st.column_config.NumberColumn("Volume last 24h (USD)", format="%,.0f"),
+                        "volume_contracts": st.column_config.NumberColumn("Volume traded (contracts)", format="%,.0f"),
+                        "volume_24h_contracts": st.column_config.NumberColumn("Volume last 24h (contracts)", format="%,.0f"),
+                        "open_interest_contracts": st.column_config.NumberColumn("Open interest (contracts)", format="%,.0f"),
+                    }
+                    st.dataframe(t, hide_index=True, width="stretch", column_config=cfg)
+                    raw = now.attrs.get("raw_sum")
+                    note = (f"Raw sum of all prices: {raw * 100:.1f}%. " if raw else "")
+                    if v == "Kalshi":
+                        note += ("Kalshi contracts pay 1 USD each, so volume and open interest in contracts "
+                                 "are roughly USD at stake. Kalshi lists only bids: a bid for No at P is an "
+                                 "offer to sell Yes at 1 - P. ")
+                    else:
+                        note += "Polymarket shares pay 1 USD each; volume is in USD. "
+                    st.caption(note + "Price and probability are the same ones used in the chart.")
+                    sheets[f"Depth {v}"] = t
+            download("market depth", sheets, venue_info(AVAILABLE) | {
+                "Depth within 5 cents": "USD of offers (buy side) or bids (sell side) within 5 cents of the "
+                                        "mid-point between best bid and best ask, from the order book."},
+                     "markets_depth.xlsx", "dl_pm_depth")
+
+    section_depth()
 
 # ================================================================== 2. POLLS
 st.header("Polls", anchor="polls")
@@ -749,13 +758,11 @@ except Exception as e:
 
 for p in poll_problems:
     st.warning(p)
+if not POLLS.empty:
+    st.caption(f"{POLLS['poll_id'].nunique()} polls loaded from {poll_origin}; latest poll: "
+               f"{POLLS['date'].max():%d %b %Y}. New rows added at the end of the sheet appear within "
+               "about 10 minutes, or right away with 'Refresh data now' in the side menu.")
 
-# Colors offered for poll groups: name -> hex. The first ones follow the reference chart.
-GROUP_COLORS = {
-    "Violet": "#7B61C9", "Light blue": "#4FA8E0", "Blue": "#1F5FAD", "Yellow": "#E3B505",
-    "Orange": "#F08A24", "Green": "#3F9C7B", "Red": "#D0544B", "Pink": "#D46BA8",
-    "Brown": "#8D6E63", "Grey": "#9AA3B2",
-}
 # Suggested color by keyword in the group name (first match wins); the user can change it.
 COLOR_HINTS = [("provincias", "Orange"), ("lla", "Violet"), ("libertad", "Violet"),
                ("peron", "Light blue"), ("fuerza patria", "Light blue"), ("patria", "Light blue"),
@@ -787,11 +794,6 @@ def suggested_colors(names: list) -> dict:
         if n not in out:
             out[n] = free.pop(0) if free else "Grey"
     return out
-
-
-def swatch(hex_color: str) -> str:
-    return (f"<div style='width:1.4rem;height:1.4rem;border-radius:50%;margin-bottom:1rem;"
-            f"background:{hex_color};'></div>")
 
 
 def default_custom_groups(polls: pd.DataFrame) -> list:
@@ -991,28 +993,29 @@ if ICG and ICC:
                         horizontal=True, key="cmp_mode")
         a = ICG[0][["date", "ICG"]]
         b = icc_mod.national(ICC)
-        m = a.merge(b, on="date", how="inner")
+        m = a.merge(b, on="date", how="outer").sort_values("date").reset_index(drop=True)
         m["ICG x 20"] = m["ICG"] * 20
         if mode.startswith("Both"):
             ya, yb, title = m["ICG x 20"], m["ICC"], "Index (0-100)"
             note = ("Both indices on the same 0-100 range. Compare how they move rather than their "
                     "levels: the two surveys ask different questions.")
         else:
-            base = m[m["date"] == "2023-12-01"]
-            if base.empty:
-                base = m.iloc[[0]]
-            m["ICG (Dec 2023 = 100)"] = m["ICG"] / base["ICG"].iloc[0] * 100
-            m["ICC (Dec 2023 = 100)"] = m["ICC"] / base["ICC"].iloc[0] * 100
+            def rebase(s):
+                ref = s[m["date"] == pd.Timestamp("2023-12-01")].dropna()
+                return s / (ref.iloc[0] if not ref.empty else s.dropna().iloc[0]) * 100
+            m["ICG (Dec 2023 = 100)"] = rebase(m["ICG"])
+            m["ICC (Dec 2023 = 100)"] = rebase(m["ICC"])
             ya, yb, title = m["ICG (Dec 2023 = 100)"], m["ICC (Dec 2023 = 100)"], "Index (Dec 2023 = 100)"
             note = "Each index relative to its own value in December 2023, the month Milei took office."
         fig = go.Figure()
-        fig.add_scatter(x=m["date"], y=ya, name="Government confidence (ICG)", mode="lines",
+        ka, kb = ya.notna(), yb.notna()
+        fig.add_scatter(x=m.loc[ka, "date"], y=ya[ka], name="Government confidence (ICG)", mode="lines",
                         line=dict(color=ICG_COLOR, width=2.4), hovertemplate="%{y:.1f}")
-        fig.add_scatter(x=m["date"], y=yb, name="Consumer confidence (ICC)", mode="lines",
+        fig.add_scatter(x=m.loc[kb, "date"], y=yb[kb], name="Consumer confidence (ICC)", mode="lines",
                         line=dict(color=ICC_COLOR, width=2.4), hovertemplate="%{y:.1f}")
         base_layout(fig, title, period=period)
         st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG, theme=None, key="cmp_chart")
-        st.caption(note)
+        st.caption(note + f" Latest month: ICG {m.loc[ka, 'date'].max():%B %Y}, ICC {m.loc[kb, 'date'].max():%B %Y}.")
         source(f"{ICG_SOURCE} {ICC_SOURCE}")
         download("both series", {"ICG vs ICC": m}, {"ICG": ICG_SOURCE, "ICC": ICC_SOURCE,
                  "Note": "ICG ranges 0-5; 'ICG x 20' puts it on 0-100."}, "icg_vs_icc.xlsx", "dl_cmp")
@@ -1082,6 +1085,10 @@ if ICG:
                             line=dict(color="#9AA3B2", width=1.6, dash="dot"), hovertemplate="%{y:.2f}")
         base_layout(fig, "ICG (0-5)", height=440, period=period)
         st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG, theme=None, key="icg_bd_chart")
+        last_nat, last_bd = ICG[0]["date"].max(), t["date"].max() if not t.empty else None
+        if last_bd is not None and last_bd < last_nat:
+            st.info(f"The breakdown by {dim.lower()} has data up to {last_bd:%B %Y}, while the national ICG "
+                    f"goes up to {last_nat:%B %Y}. Fill those columns of the icg tab for the newer months.")
         if dim != "Components" and t["n"].notna().any():
             latest = t[t["date"] == t["date"].max()]
             st.caption(f"Respondents in {t['date'].max():%B %Y}: "
@@ -1126,6 +1133,9 @@ if ICC:
                         line=dict(color="#9AA3B2", width=1.6, dash="dot"), hovertemplate="%{y:.1f}")
         base_layout(fig, "ICC (0-100)", height=440, period=period)
         st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG, theme=None, key="icc_bd_chart")
+        if not t.empty and t["date"].max() < nat.index.max():
+            st.info(f"The breakdown by {dim.lower()} has data up to {t['date'].max():%B %Y}, while the national "
+                    f"ICC goes up to {nat.index.max():%B %Y}. Fill those columns of the icc tab for the newer months.")
         if dim == "Components":
             st.caption("Personal situation, the macroeconomic situation and buying conditions for "
                        "durable goods and real estate are the three components of the ICC.")
